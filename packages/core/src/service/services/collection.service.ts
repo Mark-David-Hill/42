@@ -607,54 +607,415 @@ export class CollectionService implements OnModuleInit {
      * If applyToChangedVariantsOnly (default: true) is false, then apply collection job will process all variants
      * This param is used when we update collection and collection filters are changed to update all
      * variants (because other attributes of collection can be changed https://github.com/vendure-ecommerce/vendure/issues/1015)
+     * 
+     * This implementation has been optimized to:
+     * - Use database transactions for consistency
+     * - Reduce the number of database round trips
+     * - Use bulk operations instead of chunked iterations
+     * - Implement proper error handling and logging
+     * - Only select necessary columns (IDs) for better performance
      */
     private async applyCollectionFiltersInternal(
         collection: Collection,
         applyToChangedVariantsOnly = true,
     ): Promise<ID[]> {
-        const ancestorFilters = await this.getAncestorFilters(collection);
-        const preIds = await this.getCollectionProductVariantIds(collection);
-        const filteredVariantIds = await this.getFilteredProductVariantIds([
-            ...ancestorFilters,
-            ...(collection.filters || []),
-        ]);
-        const postIds = filteredVariantIds.map(v => v.id);
-        const preIdsSet = new Set(preIds);
-        const postIdsSet = new Set(postIds);
-
-        const toDeleteIds = preIds.filter(id => !postIdsSet.has(id));
-        const toAddIds = postIds.filter(id => !preIdsSet.has(id));
-
+        const queryRunner = this.connection.rawConnection.createQueryRunner();
+        
         try {
-            // First we remove variants that are no longer in the collection
-            const chunkedDeleteIds = this.chunkArray(toDeleteIds, 500);
-
-            for (const chunkedDeleteId of chunkedDeleteIds) {
-                await this.connection.rawConnection
-                    .createQueryBuilder()
-                    .relation(Collection, 'productVariants')
-                    .of(collection)
-                    .remove(chunkedDeleteId);
+            // Start a transaction for consistency
+            await queryRunner.startTransaction();
+            
+            // Get all filters (including ancestors) efficiently
+            const allFilters = await this.getAllFiltersOptimized(collection, queryRunner);
+            
+            // Get current variant IDs with a simple query
+            const currentVariantIds = await this.getCurrentVariantIds(collection.id, queryRunner);
+            
+            // Get filtered variant IDs
+            let filteredVariantIds: ID[] = [];
+            if (allFilters.length > 0) {
+                filteredVariantIds = await this.getFilteredVariantIdsOptimized(allFilters, queryRunner);
             }
-
-            // Then we add variants have been added
-            const chunkedAddIds = this.chunkArray(toAddIds, 500);
-
-            for (const chunkedAddId of chunkedAddIds) {
-                await this.connection.rawConnection
-                    .createQueryBuilder()
-                    .relation(Collection, 'productVariants')
-                    .of(collection)
-                    .add(chunkedAddId);
+            
+            // Calculate changes using efficient database operations
+            const { toAdd, toRemove } = await this.calculateVariantChanges(
+                collection.id,
+                currentVariantIds,
+                filteredVariantIds,
+                queryRunner
+            );
+            
+            // Apply changes using bulk operations
+            await this.applyBulkChanges(collection.id, toAdd, toRemove, queryRunner);
+            
+            // Commit the transaction
+            await queryRunner.commitTransaction();
+            
+            // Return affected variant IDs based on the flag
+            if (applyToChangedVariantsOnly) {
+                return [...toAdd, ...toRemove];
+            } else {
+                return filteredVariantIds;
             }
-        } catch (e: any) {
-            Logger.error(e);
+            
+        } catch (error) {
+            // Rollback on error
+            await queryRunner.rollbackTransaction();
+            
+            // Enhanced error logging
+            Logger.error(
+                `Failed to apply collection filters for collection ${collection.id}`,
+                'CollectionService',
+                {
+                    collectionId: collection.id,
+                    collectionName: collection.name,
+                    error: error instanceof Error ? error.message : String(error),
+                    stack: error instanceof Error ? error.stack : undefined,
+                }
+            );
+            
+            throw error;
+        } finally {
+            // Always release the query runner
+            await queryRunner.release();
         }
+    }
 
-        if (applyToChangedVariantsOnly) {
-            return [...preIds.filter(id => !postIdsSet.has(id)), ...postIds.filter(id => !preIdsSet.has(id))];
+    /**
+     * Optimized method to get all filters including ancestors using efficient queries
+     */
+    private async getAllFiltersOptimized(
+        collection: Collection,
+        queryRunner: any
+    ): Promise<ConfigurableOperation[]> {
+        const allFilters: ConfigurableOperation[] = [];
+        
+        // Add current collection's filters
+        if (collection.filters) {
+            allFilters.push(...collection.filters);
+        }
+        
+        // Get ancestor filters if inheritFilters is true
+        if (collection.inheritFilters && collection.parentId) {
+            const ancestorFilters = await this.getAncestorFiltersOptimized(collection.parentId, queryRunner);
+            allFilters.unshift(...ancestorFilters);
+        }
+        
+        return allFilters;
+    }
+
+    /**
+     * Recursively get ancestor filters using a more efficient approach
+     */
+    private async getAncestorFiltersOptimized(
+        parentId: ID,
+        queryRunner: any
+    ): Promise<ConfigurableOperation[]> {
+        const result = await queryRunner.query(`
+            WITH RECURSIVE ancestor_tree AS (
+                -- Base case: start with the direct parent
+                SELECT 
+                    c.id,
+                    c.parentId,
+                    c.filters,
+                    c.inheritFilters,
+                    1 as level
+                FROM collection c
+                WHERE c.id = ?
+                
+                UNION ALL
+                
+                -- Recursive case: get parents until we hit root or inheritFilters = false
+                SELECT 
+                    c.id,
+                    c.parentId,
+                    c.filters,
+                    c.inheritFilters,
+                    at.level + 1
+                FROM collection c
+                INNER JOIN ancestor_tree at ON c.id = at.parentId
+                WHERE at.inheritFilters = true
+            )
+            SELECT filters, inheritFilters
+            FROM ancestor_tree
+            ORDER BY level DESC
+        `, [parentId]);
+
+        const ancestorFilters: ConfigurableOperation[] = [];
+        
+        for (const row of result) {
+            if (row.filters) {
+                const filters = typeof row.filters === 'string' 
+                    ? JSON.parse(row.filters) 
+                    : row.filters;
+                ancestorFilters.push(...filters);
+            }
+            
+            // Stop if we hit an ancestor with inheritFilters = false
+            if (!row.inheritFilters) {
+                break;
+            }
+        }
+        
+        return ancestorFilters;
+    }
+
+    /**
+     * Get current variant IDs for a collection efficiently
+     */
+    private async getCurrentVariantIds(
+        collectionId: ID,
+        queryRunner: any
+    ): Promise<ID[]> {
+        const result = await queryRunner.query(`
+            SELECT productVariantId as id
+            FROM collection_product_variants_product_variant
+            WHERE collectionId = ?
+            ORDER BY productVariantId
+        `, [collectionId]);
+        
+        return result.map((row: any) => row.id);
+    }
+
+    /**
+     * Get filtered variant IDs using optimized query building
+     */
+    private async getFilteredVariantIdsOptimized(
+        filters: ConfigurableOperation[],
+        queryRunner: any
+    ): Promise<ID[]> {
+        const { collectionFilters } = this.configService.catalogOptions;
+        
+        let qb = queryRunner.manager
+            .getRepository(ProductVariant)
+            .createQueryBuilder('productVariant');
+        
+        // Apply all filters
+        for (const filterType of collectionFilters) {
+            const filtersOfType = filters.filter(f => f.code === filterType.code);
+            if (filtersOfType.length) {
+                for (const filter of filtersOfType) {
+                    qb = filterType.apply(qb, filter.args);
+                }
+            }
+        }
+        
+        // Only select IDs for performance
+        const results = await qb
+            .select('productVariant.id', 'id')
+            .getRawMany();
+        
+        return results.map(r => r.id);
+    }
+
+    /**
+     * Calculate variant changes using efficient database operations
+     */
+    private async calculateVariantChanges(
+        collectionId: ID,
+        currentIds: ID[],
+        filteredIds: ID[],
+        queryRunner: any
+    ): Promise<{ toAdd: ID[], toRemove: ID[] }> {
+        // For small datasets, use in-memory calculation
+        if (currentIds.length < 1000 && filteredIds.length < 1000) {
+            const currentSet = new Set(currentIds);
+            const filteredSet = new Set(filteredIds);
+            
+            return {
+                toAdd: filteredIds.filter(id => !currentSet.has(id)),
+                toRemove: currentIds.filter(id => !filteredSet.has(id)),
+            };
+        }
+        
+        // For large datasets, use database operations
+        const dbType = queryRunner.connection.options.type;
+        
+        if (dbType === 'postgres' || dbType === 'cockroachdb') {
+            // Use PostgreSQL arrays for efficient set operations
+            return this.calculateChangesPostgres(collectionId, currentIds, filteredIds, queryRunner);
         } else {
-            return [...preIds.filter(id => !postIdsSet.has(id)), ...postIds];
+            // Use temporary tables for other databases
+            return this.calculateChangesWithTempTables(collectionId, currentIds, filteredIds, queryRunner);
+        }
+    }
+
+    /**
+     * PostgreSQL-specific implementation using arrays
+     */
+    private async calculateChangesPostgres(
+        collectionId: ID,
+        currentIds: ID[],
+        filteredIds: ID[],
+        queryRunner: any
+    ): Promise<{ toAdd: ID[], toRemove: ID[] }> {
+        // Find IDs to add
+        const toAddResult = filteredIds.length > 0 ? await queryRunner.query(`
+            SELECT unnest($1::bigint[]) AS id
+            EXCEPT
+            SELECT unnest($2::bigint[])
+        `, [filteredIds, currentIds]) : [];
+        
+        // Find IDs to remove
+        const toRemoveResult = currentIds.length > 0 ? await queryRunner.query(`
+            SELECT unnest($1::bigint[]) AS id
+            EXCEPT
+            SELECT unnest($2::bigint[])
+        `, [currentIds, filteredIds]) : [];
+        
+        return {
+            toAdd: toAddResult.map((r: any) => r.id),
+            toRemove: toRemoveResult.map((r: any) => r.id),
+        };
+    }
+
+    /**
+     * Generic implementation using temporary tables
+     */
+    private async calculateChangesWithTempTables(
+        collectionId: ID,
+        currentIds: ID[],
+        filteredIds: ID[],
+        queryRunner: any
+    ): Promise<{ toAdd: ID[], toRemove: ID[] }> {
+        const timestamp = Date.now();
+        const tempTableCurrent = `temp_current_${collectionId}_${timestamp}`;
+        const tempTableFiltered = `temp_filtered_${collectionId}_${timestamp}`;
+        
+        try {
+            // Create temporary tables
+            const idType = this.getIdColumnType(queryRunner);
+            await queryRunner.query(`CREATE TEMPORARY TABLE ${tempTableCurrent} (id ${idType} PRIMARY KEY)`);
+            await queryRunner.query(`CREATE TEMPORARY TABLE ${tempTableFiltered} (id ${idType} PRIMARY KEY)`);
+            
+            // Bulk insert current IDs
+            if (currentIds.length > 0) {
+                const currentChunks = this.chunkArray(currentIds, 1000);
+                for (const chunk of currentChunks) {
+                    const values = chunk.map(id => `(${id})`).join(',');
+                    await queryRunner.query(`INSERT INTO ${tempTableCurrent} (id) VALUES ${values}`);
+                }
+            }
+            
+            // Bulk insert filtered IDs
+            if (filteredIds.length > 0) {
+                const filteredChunks = this.chunkArray(filteredIds, 1000);
+                for (const chunk of filteredChunks) {
+                    const values = chunk.map(id => `(${id})`).join(',');
+                    await queryRunner.query(`INSERT INTO ${tempTableFiltered} (id) VALUES ${values}`);
+                }
+            }
+            
+            // Find IDs to add
+            const toAddResult = await queryRunner.query(`
+                SELECT f.id 
+                FROM ${tempTableFiltered} f
+                LEFT JOIN ${tempTableCurrent} c ON f.id = c.id
+                WHERE c.id IS NULL
+            `);
+            
+            // Find IDs to remove
+            const toRemoveResult = await queryRunner.query(`
+                SELECT c.id 
+                FROM ${tempTableCurrent} c
+                LEFT JOIN ${tempTableFiltered} f ON c.id = f.id
+                WHERE f.id IS NULL
+            `);
+            
+            return {
+                toAdd: toAddResult.map((r: any) => r.id),
+                toRemove: toRemoveResult.map((r: any) => r.id),
+            };
+            
+        } finally {
+            // Clean up temporary tables
+            await queryRunner.query(`DROP TABLE IF EXISTS ${tempTableCurrent}`).catch(() => {});
+            await queryRunner.query(`DROP TABLE IF EXISTS ${tempTableFiltered}`).catch(() => {});
+        }
+    }
+
+    /**
+     * Apply bulk changes to collection-variant relationships
+     */
+    private async applyBulkChanges(
+        collectionId: ID,
+        toAdd: ID[],
+        toRemove: ID[],
+        queryRunner: any
+    ): Promise<void> {
+        const dbType = queryRunner.connection.options.type;
+        
+        // Remove variants in bulk
+        if (toRemove.length > 0) {
+            if (dbType === 'postgres' || dbType === 'cockroachdb') {
+                await queryRunner.query(`
+                    DELETE FROM collection_product_variants_product_variant
+                    WHERE "collectionId" = $1 AND "productVariantId" = ANY($2::bigint[])
+                `, [collectionId, toRemove]);
+            } else {
+                // For other databases, use IN clause with chunks
+                const chunks = this.chunkArray(toRemove, 500);
+                for (const chunk of chunks) {
+                    const placeholders = chunk.map(() => '?').join(',');
+                    await queryRunner.query(`
+                        DELETE FROM collection_product_variants_product_variant
+                        WHERE collectionId = ? AND productVariantId IN (${placeholders})
+                    `, [collectionId, ...chunk]);
+                }
+            }
+            
+            Logger.verbose(
+                `Removed ${toRemove.length} variants from collection ${collectionId}`,
+                'CollectionService'
+            );
+        }
+        
+        // Add variants in bulk
+        if (toAdd.length > 0) {
+            if (dbType === 'postgres' || dbType === 'cockroachdb') {
+                // Use PostgreSQL's efficient INSERT with unnest
+                await queryRunner.query(`
+                    INSERT INTO collection_product_variants_product_variant ("collectionId", "productVariantId")
+                    SELECT $1, unnest($2::bigint[])
+                    ON CONFLICT ("collectionId", "productVariantId") DO NOTHING
+                `, [collectionId, toAdd]);
+            } else {
+                // For other databases, use bulk insert with chunks
+                const chunks = this.chunkArray(toAdd, 500);
+                for (const chunk of chunks) {
+                    const values = chunk.map(variantId => `(${collectionId}, ${variantId})`).join(',');
+                    await queryRunner.query(`
+                        INSERT INTO collection_product_variants_product_variant (collectionId, productVariantId)
+                        VALUES ${values}
+                    `);
+                }
+            }
+            
+            Logger.verbose(
+                `Added ${toAdd.length} variants to collection ${collectionId}`,
+                'CollectionService'
+            );
+        }
+    }
+
+    /**
+     * Get the appropriate ID column type based on the database
+     */
+    private getIdColumnType(queryRunner: any): string {
+        const dbType = queryRunner.connection.options.type;
+        
+        switch (dbType) {
+            case 'postgres':
+            case 'cockroachdb':
+                return 'BIGINT';
+            case 'mysql':
+            case 'mariadb':
+                return 'BIGINT';
+            case 'sqlite':
+            case 'better-sqlite3':
+                return 'INTEGER';
+            default:
+                return 'BIGINT';
         }
     }
 
