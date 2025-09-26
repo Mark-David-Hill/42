@@ -68,6 +68,11 @@ export type ApplyCollectionFiltersJobData = {
 export class CollectionService implements OnModuleInit {
     private rootCollection: Translated<Collection> | undefined;
     private applyFiltersQueue: JobQueue<ApplyCollectionFiltersJobData>;
+    private junctionTableMetadata: {
+        tableName: string;
+        collectionColumn: string;
+        variantColumn: string;
+    } | undefined;
 
     constructor(
         private connection: TransactionalConnection,
@@ -363,8 +368,7 @@ export class CollectionService implements OnModuleInit {
 
     /**
      * @description
-     * Gets the ancestors of a given collection. Note that since ProductCategories are implemented as an adjacency list, this method
-     * will produce more queries the deeper the collection is in the tree.
+     * Gets the ancestors of a given collection. Uses TypeORM's closure table for efficient querying.
      */
     getAncestors(collectionId: ID): Promise<Collection[]>;
     getAncestors(collectionId: ID, ctx: RequestContext): Promise<Array<Translated<Collection>>>;
@@ -372,36 +376,27 @@ export class CollectionService implements OnModuleInit {
         collectionId: ID,
         ctx?: RequestContext,
     ): Promise<Array<Translated<Collection> | Collection>> {
-        const getParent = async (id: ID, _ancestors: Collection[] = []): Promise<Collection[]> => {
-            const parent = await this.connection
-                .getRepository(ctx, Collection)
-                .createQueryBuilder()
-                .relation(Collection, 'parent')
-                .of(id)
-                .loadOne();
-            if (parent) {
-                if (!parent.isRoot) {
-                    _ancestors.push(parent);
-                    return getParent(parent.id, _ancestors);
-                }
-            }
-            return _ancestors;
-        };
-        const ancestors = await getParent(collectionId);
-
-        return this.connection
-            .getRepository(ctx, Collection)
-            .find({ where: { id: In(ancestors.map(c => c.id)) } })
-            .then(categories => {
-                const resultCategories: Array<Collection | Translated<Collection>> = [];
-                ancestors.forEach(a => {
-                    const category = categories.find(c => c.id === a.id);
-                    if (category) {
-                        resultCategories.push(ctx ? this.translator.translate(category, ctx) : category);
-                    }
-                });
-                return resultCategories;
-            });
+        // Use TypeORM's tree repository to get ancestors efficiently
+        const repo = this.connection.getRepository(ctx, Collection);
+        const treeRepo = repo.manager.getTreeRepository(Collection);
+        
+        const collection = await repo.findOne({ where: { id: collectionId } });
+        if (!collection) {
+            return [];
+        }
+        
+        // Get all ancestors in a single query using closure table
+        const ancestors = await treeRepo.findAncestors(collection);
+        
+        // Filter out the collection itself and the root collection
+        const filteredAncestors = ancestors.filter(
+            a => a.id !== collectionId && !a.isRoot
+        );
+        
+        if (ctx) {
+            return filteredAncestors.map(a => this.translator.translate(a, ctx));
+        }
+        return filteredAncestors;
     }
 
     async previewCollectionVariants(
@@ -612,49 +607,137 @@ export class CollectionService implements OnModuleInit {
         collection: Collection,
         applyToChangedVariantsOnly = true,
     ): Promise<ID[]> {
-        const ancestorFilters = await this.getAncestorFilters(collection);
-        const preIds = await this.getCollectionProductVariantIds(collection);
-        const filteredVariantIds = await this.getFilteredProductVariantIds([
-            ...ancestorFilters,
-            ...(collection.filters || []),
-        ]);
-        const postIds = filteredVariantIds.map(v => v.id);
-        const preIdsSet = new Set(preIds);
-        const postIdsSet = new Set(postIds);
-
-        const toDeleteIds = preIds.filter(id => !postIdsSet.has(id));
-        const toAddIds = postIds.filter(id => !preIdsSet.has(id));
-
+        const startTime = Date.now();
+        const collectionId = collection.id;
+        
         try {
-            // First we remove variants that are no longer in the collection
-            const chunkedDeleteIds = this.chunkArray(toDeleteIds, 500);
-
-            for (const chunkedDeleteId of chunkedDeleteIds) {
-                await this.connection.rawConnection
-                    .createQueryBuilder()
-                    .relation(Collection, 'productVariants')
-                    .of(collection)
-                    .remove(chunkedDeleteId);
+            // Get ancestor filters first
+            const ancestorFilters = await this.getAncestorFilters(collection);
+            const allFilters = [...ancestorFilters, ...(collection.filters || [])];
+            
+            // Get the junction table metadata (cached for performance)
+            if (!this.junctionTableMetadata) {
+                const metadata = this.connection.rawConnection.getMetadata(Collection);
+                const junctionMetadata = metadata.manyToManyRelations.find(
+                    r => r.propertyName === 'productVariants'
+                );
+                
+                if (!junctionMetadata || !junctionMetadata.junctionTableName) {
+                    throw new Error('Could not find junction table for Collection.productVariants');
+                }
+                
+                this.junctionTableMetadata = {
+                    tableName: junctionMetadata.junctionTableName,
+                    collectionColumn: junctionMetadata.junctionColumns.find(
+                        col => col.propertyName === 'collection'
+                    )?.databaseName || 'collectionId',
+                    variantColumn: junctionMetadata.junctionColumns.find(
+                        col => col.propertyName === 'productVariants'
+                    )?.databaseName || 'productVariantId',
+                };
             }
-
-            // Then we add variants have been added
-            const chunkedAddIds = this.chunkArray(toAddIds, 500);
-
-            for (const chunkedAddId of chunkedAddIds) {
-                await this.connection.rawConnection
-                    .createQueryBuilder()
-                    .relation(Collection, 'productVariants')
-                    .of(collection)
-                    .add(chunkedAddId);
+            
+            const { tableName: junctionTableName, collectionColumn, variantColumn } = this.junctionTableMetadata;
+            
+            // Step 1: Get current variant IDs using a single optimized query
+            const currentVariantsQuery = this.connection.rawConnection
+                .createQueryBuilder()
+                .select(`${variantColumn}`, 'id')
+                .from(junctionTableName, 'junction')
+                .where(`${collectionColumn} = :collectionId`, { collectionId });
+            
+            const currentVariants = await currentVariantsQuery.getRawMany();
+            const preIds = currentVariants.map(v => v.id);
+            
+            // Step 2: Get filtered variant IDs based on collection filters
+            const filteredVariantIds = await this.getFilteredProductVariantIds(allFilters);
+            const postIds = filteredVariantIds.map(v => v.id);
+            
+            // Step 3: Calculate differences using Sets for O(1) lookups
+            const preIdsSet = new Set(preIds);
+            const postIdsSet = new Set(postIds);
+            
+            const toDeleteIds = preIds.filter(id => !postIdsSet.has(id));
+            const toAddIds = postIds.filter(id => !preIdsSet.has(id));
+            
+            Logger.debug(
+                `Applying collection filters for collection ${collectionId}: ` +
+                `${toDeleteIds.length} to remove, ${toAddIds.length} to add`,
+            );
+            
+            // Step 4: Perform batch operations using raw queries for better performance
+            const queryRunner = this.connection.rawConnection.createQueryRunner();
+            await queryRunner.startTransaction();
+            
+            try {
+                // Delete variants that should no longer be in the collection
+                if (toDeleteIds.length > 0) {
+                    const deleteChunks = this.chunkArray(toDeleteIds, 1000);
+                    for (const chunk of deleteChunks) {
+                        await queryRunner.query(
+                            `DELETE FROM ${junctionTableName} WHERE ${collectionColumn} = ? AND ${variantColumn} IN (${chunk.map(() => '?').join(',')})`,
+                            [collectionId, ...chunk]
+                        );
+                    }
+                }
+                
+                // Add new variants to the collection
+                if (toAddIds.length > 0) {
+                    const dbType = this.connection.rawConnection.options.type;
+                    const addChunks = this.chunkArray(toAddIds, 1000);
+                    
+                    for (const chunk of addChunks) {
+                        if (dbType === 'mysql' || dbType === 'mariadb' || dbType === 'aurora-mysql') {
+                            // MySQL syntax
+                            const values = chunk.map(variantId => `(${collectionId}, ${variantId})`).join(',');
+                            await queryRunner.query(
+                                `INSERT IGNORE INTO ${junctionTableName} (${collectionColumn}, ${variantColumn}) VALUES ${values}`
+                            );
+                        } else if (dbType === 'postgres' || dbType === 'aurora-postgres' || dbType === 'cockroachdb') {
+                            // PostgreSQL syntax
+                            const values = chunk.map(variantId => `(${collectionId}, ${variantId})`).join(',');
+                            await queryRunner.query(
+                                `INSERT INTO ${junctionTableName} (${collectionColumn}, ${variantColumn}) VALUES ${values} ON CONFLICT DO NOTHING`
+                            );
+                        } else {
+                            // SQLite and other databases - use individual inserts
+                            for (const variantId of chunk) {
+                                await queryRunner.query(
+                                    `INSERT OR IGNORE INTO ${junctionTableName} (${collectionColumn}, ${variantColumn}) VALUES (?, ?)`,
+                                    [collectionId, variantId]
+                                );
+                            }
+                        }
+                    }
+                }
+                
+                await queryRunner.commitTransaction();
+            } catch (error: any) {
+                await queryRunner.rollbackTransaction();
+                Logger.error(
+                    `Failed to update collection-variant relationships for collection ${collectionId}: ${error.message}`,
+                    error.stack,
+                );
+                throw error;
+            } finally {
+                await queryRunner.release();
             }
-        } catch (e: any) {
-            Logger.error(e);
-        }
-
-        if (applyToChangedVariantsOnly) {
-            return [...preIds.filter(id => !postIdsSet.has(id)), ...postIds.filter(id => !preIdsSet.has(id))];
-        } else {
-            return [...preIds.filter(id => !postIdsSet.has(id)), ...postIds];
+            
+            const duration = Date.now() - startTime;
+            Logger.debug(`Collection filters applied in ${duration}ms for collection ${collectionId}`);
+            
+            // Return the affected variant IDs
+            if (applyToChangedVariantsOnly) {
+                return [...toDeleteIds, ...toAddIds];
+            } else {
+                return [...toDeleteIds, ...postIds];
+            }
+        } catch (error: any) {
+            Logger.error(
+                `Error applying collection filters for collection ${collectionId}: ${error.message}`,
+                error.stack,
+            );
+            throw error;
         }
     }
 
